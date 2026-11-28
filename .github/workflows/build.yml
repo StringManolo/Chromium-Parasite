@@ -370,6 +370,217 @@ jobs:
             file work/frida/libfrida-gadget.so 2>&1 || true
           } > reports/build-report.txt
 
+      
+      - name: Install reconnaissance tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            aapt \
+            binutils \
+            unzip \
+            jq \
+            file \
+            python3
+
+          java -version
+
+      - name: Install JADX
+        run: |
+          set -euo pipefail
+
+          mkdir -p tools reports/recon
+
+          JADX_URL="$(
+            curl -fsSL \
+              https://api.github.com/repos/skylot/jadx/releases/latest \
+              | jq -r '.assets[] | select(.name | test("^jadx-[0-9.]+\\.zip$")) | .browser_download_url' \
+              | head -n 1
+          )"
+
+          if [ -z "$JADX_URL" ]; then
+            echo "::error::Could not find JADX release ZIP"
+            exit 1
+          fi
+
+          curl -fL "$JADX_URL" -o tools/jadx.zip
+          mkdir -p tools/jadx
+          unzip -q tools/jadx.zip -d tools/jadx
+
+          chmod +x tools/jadx/bin/jadx
+          tools/jadx/bin/jadx --version
+
+      - name: Verify APK input
+        run: |
+          set -euo pipefail
+
+          test -s work/chromium.apk
+
+          mkdir -p reports/recon
+
+          sha256sum work/chromium.apk \
+            | tee reports/recon/apk-sha256.txt
+
+          stat work/chromium.apk \
+            | tee reports/recon/apk-stat.txt
+
+          file work/chromium.apk \
+            | tee reports/recon/apk-file.txt
+
+      - name: Inspect APK identity
+        run: |
+          set -euo pipefail
+
+          aapt dump badging work/chromium.apk \
+            | tee reports/recon/badging.txt
+
+          aapt dump permissions work/chromium.apk \
+            | tee reports/recon/permissions.txt
+
+          unzip -Z1 work/chromium.apk \
+            | sort \
+            > reports/recon/apk-entries.txt
+
+          grep -E '^classes([0-9]+)?\.dex$' \
+            reports/recon/apk-entries.txt \
+            > reports/recon/dex-files.txt || true
+
+          grep -E '^lib/[^/]+/.*\.so$' \
+            reports/recon/apk-entries.txt \
+            > reports/recon/native-libraries.txt || true
+
+      - name: Inspect Android manifest
+        run: |
+          set -euo pipefail
+
+          aapt dump xmltree \
+            work/chromium.apk \
+            AndroidManifest.xml \
+            > reports/recon/manifest-tree.txt
+
+          grep -n -E \
+            'E: (application|activity|activity-alias|service|receiver|provider)|A: android:(name|process|exported|debuggable|multiprocess|isolatedProcess)' \
+            reports/recon/manifest-tree.txt \
+            > reports/recon/manifest-components.txt || true
+
+      - name: Extract native library metadata
+        run: |
+          set -euo pipefail
+
+          mkdir -p reports/recon/native
+
+          while IFS= read -r LIB; do
+            [ -n "$LIB" ] || continue
+
+            NAME="$(basename "$LIB")"
+
+            unzip -p work/chromium.apk "$LIB" \
+              > "/tmp/$NAME"
+
+            {
+              echo "===== $LIB ====="
+              file "/tmp/$NAME"
+              readelf -h "/tmp/$NAME" || true
+              readelf -d "/tmp/$NAME" || true
+            } >> reports/recon/native/library-metadata.txt
+
+          done < reports/recon/native-libraries.txt
+
+          unzip -p work/chromium.apk \
+            lib/arm64-v8a/libchrome.so \
+            > /tmp/libchrome.so
+
+          {
+            echo "===== libchrome.so symbols ====="
+            readelf -Ws /tmp/libchrome.so \
+              | grep -Ei \
+                'JNI_OnLoad|JNIEnv|Java_|RegisterNatives|base::CommandLine|ContentMain|BrowserMain|NetworkService' \
+              || true
+          } > reports/recon/native/chrome-symbols.txt
+
+          strings /tmp/libchrome.so \
+            | grep -Ei \
+              'NetworkService|RenderProcess|BrowserMain|ContentMain|ChromeApplication|JNI_OnLoad|Cronet|QUIC|WebRTC' \
+            | sort -u \
+            > reports/recon/native/chrome-strings.txt || true
+
+      - name: Decompile DEX for reconnaissance
+        run: |
+          set -euo pipefail
+
+          mkdir -p reports/recon/jadx
+
+          tools/jadx/bin/jadx \
+            --no-res \
+            --threads-count 2 \
+            -d reports/recon/jadx \
+            work/chromium.apk \
+            2>&1 | tee reports/recon/jadx.log
+
+      - name: Identify Chromium initialization points
+        run: |
+          set -euo pipefail
+
+          SRC=reports/recon/jadx/sources
+
+          if [ ! -d "$SRC" ]; then
+            echo "::warning::JADX source directory not found"
+            exit 0
+          fi
+
+          grep -RniE \
+            'class .*Application|extends Application|attachBaseContext|onCreate\(|System\.loadLibrary|Runtime\.getRuntime\(\)\.load|LibraryLoader|ChromeBrowserInitializer|ContentMain' \
+            "$SRC" \
+            --include='*.java' \
+            > reports/recon/java-initialization-hits.txt || true
+
+          grep -RniE \
+            'NetworkService|NetworkChangeNotifier|Cronet|URLRequestContext|RenderProcessHost|ChildProcessService|SandboxedProcessService' \
+            "$SRC" \
+            --include='*.java' \
+            > reports/recon/chromium-component-hits.txt || true
+
+          find "$SRC" -type f -name '*.java' \
+            | sort \
+            > reports/recon/decompiled-java-files.txt
+
+      - name: Generate reconnaissance summary
+        run: |
+          set -euo pipefail
+
+          {
+            echo "# Chromium APK reconnaissance"
+            echo
+            echo "## APK identity"
+            grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:)' \
+              reports/recon/badging.txt || true
+            echo
+            echo "## DEX files"
+            cat reports/recon/dex-files.txt
+            echo
+            echo "## Native libraries"
+            cat reports/recon/native-libraries.txt
+            echo
+            echo "## Manifest components"
+            cat reports/recon/manifest-components.txt
+            echo
+            echo "## Java initialization hits"
+            wc -l reports/recon/java-initialization-hits.txt
+            echo
+            echo "## Chromium component hits"
+            wc -l reports/recon/chromium-component-hits.txt
+          } > reports/recon/README.md
+
+          cat reports/recon/README.md
+
+      - name: Upload reconnaissance report
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-reconnaissance
+          path: reports/recon/
+          if-no-files-found: error
+          retention-days: 30
+
+
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
