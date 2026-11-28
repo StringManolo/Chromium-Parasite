@@ -225,6 +225,7 @@ jobs:
           print("\nSelected:", selected["path"])
           PY
 
+      
       - name: Inspect selected APK
         run: |
           mkdir -p reports/apk
@@ -232,17 +233,22 @@ jobs:
           aapt dump badging work/chromium.apk \
             | tee reports/apk/badging.txt
 
-          unzip -l work/chromium.apk \
-            > reports/apk/files.txt
-
+          # Listado de rutas sin formato ni columnas.
           unzip -Z1 work/chromium.apk \
-            | grep '^lib/arm64-v8a/.*\.so$' \
-            > reports/apk/arm64-libraries.txt || true
+            > reports/apk/entries.txt
 
-          if ! grep -q '^lib/arm64-v8a/' reports/apk/files.txt; then
+          # Extraer las bibliotecas ARM64.
+            grep -E '^lib/arm64-v8a/.*\.so$' \
+              reports/apk/entries.txt \
+              > reports/apk/arm64-libraries.txt || true
+
+          if ! grep -q '^lib/arm64-v8a/' reports/apk/entries.txt; then
             echo "::error::Selected APK does not contain ARM64 libraries"
             exit 1
           fi
+
+          echo "ARM64 libraries found:"
+          cat reports/apk/arm64-libraries.txt
 
       - name: Download Frida Gadget ARM64
         env:
