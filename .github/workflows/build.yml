@@ -1,0 +1,229 @@
+name: Chromium Parasite ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'apk/source.url'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl unzip xz-utils file jq \
+            zipalign apksigner aapt
+
+      - name: Read APK URL
+        id: source
+        run: |
+          URL="$(grep -vE '^[[:space:]]*(#|$)' apk/source.url | head -n1 | tr -d '\r')"
+
+          if [[ "$URL" != https://* ]]; then
+            echo "::error::apk/source.url must contain a direct HTTPS URL"
+            exit 1
+          fi
+
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Download Chromium APK
+        run: |
+          mkdir -p work reports dist
+
+          curl \
+            --fail \
+            --location \
+            --retry 3 \
+            --retry-delay 2 \
+            --connect-timeout 20 \
+            "${{ steps.source.outputs.url }}" \
+            -o work/chromium.apk
+
+          file work/chromium.apk
+
+          if ! unzip -t work/chromium.apk >/dev/null 2>&1; then
+            echo "::error::Downloaded file is not a valid APK/ZIP"
+            exit 1
+          fi
+
+      - name: Inspect APK
+        run: |
+          mkdir -p reports/apk
+
+          unzip -l work/chromium.apk \
+            > reports/apk/files.txt
+
+          unzip -Z1 work/chromium.apk \
+            > reports/apk/file-list.txt
+
+          aapt dump badging work/chromium.apk \
+            > reports/apk/badging.txt
+
+          unzip -Z1 work/chromium.apk \
+            | grep '^lib/arm64-v8a/.*\.so$' \
+            > reports/apk/arm64-libraries.txt || true
+
+          cat reports/apk/badging.txt
+
+          if ! grep -q '^lib/arm64-v8a/' reports/apk/file-list.txt; then
+            echo "::warning::No ARM64 native libraries found in this APK"
+          fi
+
+      - name: Download Frida Gadget ARM64
+        env:
+          FRIDA_VERSION: "17.5.2"
+        run: |
+          mkdir -p work/frida
+
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          version = os.environ["FRIDA_VERSION"]
+
+          url = (
+              "https://api.github.com/repos/frida/frida/"
+              f"releases/tags/{version}"
+          )
+
+          request = urllib.request.Request(
+              url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "chromium-parasite"
+              }
+          )
+
+          with urllib.request.urlopen(request) as response:
+              release = json.load(response)
+
+          candidates = [
+              asset for asset in release["assets"]
+              if "frida-gadget" in asset["name"]
+              and "android-arm64" in asset["name"]
+              and asset["name"].endswith(".so.xz")
+          ]
+
+          if not candidates:
+              raise SystemExit(
+                  "Could not find Android ARM64 Frida Gadget asset"
+              )
+
+          asset = candidates[0]
+
+          print("Downloading:", asset["name"])
+
+          urllib.request.urlretrieve(
+              asset["browser_download_url"],
+              "work/frida/gadget.so.xz"
+          )
+
+          with open("work/frida/version.txt", "w") as f:
+              f.write(version + "\n")
+              f.write(asset["name"] + "\n")
+          PY
+
+          xz -dc work/frida/gadget.so.xz \
+            > work/frida/libfrida-gadget.so
+
+          file work/frida/libfrida-gadget.so
+
+          sha256sum work/frida/libfrida-gadget.so \
+            > work/frida/SHA256SUMS.txt
+
+      - name: Prepare experiment variants
+        run: |
+          mkdir -p \
+            dist/baseline \
+            dist/variant-java-loader \
+            dist/variant-native-loader \
+            dist/gadget-assets \
+            dist/dashboard
+
+          cp work/chromium.apk \
+            dist/baseline/chromium.apk
+
+          cp work/frida/libfrida-gadget.so \
+            dist/gadget-assets/
+
+          cp work/frida/version.txt \
+            dist/gadget-assets/
+
+          cp work/frida/SHA256SUMS.txt \
+            dist/gadget-assets/
+
+          cp frida.config.json \
+            dist/gadget-assets/ 2>/dev/null || true
+
+          cp -r dashboard/* dist/dashboard/ 2>/dev/null || true
+
+          cat > dist/EXPERIMENTS.txt <<'EOF'
+          Chromium Parasite - ARM64 experiments
+
+          Baseline:
+            Original APK, unmodified.
+
+          Java loader:
+            Reserved for a validated Java/Smali startup injection.
+
+          Native loader:
+            Reserved for a validated native startup injection.
+
+          Gadget assets:
+            ARM64 Frida Gadget and version information.
+
+          IMPORTANT:
+            No successful Gadget injection is claimed by this build.
+            Loader variants must be implemented and validated against
+            the actual APK structure before producing installable APKs.
+          EOF
+
+      - name: Generate diagnostics
+        if: always()
+        run: |
+          mkdir -p reports
+
+          {
+            echo "Chromium Parasite diagnostics"
+            echo "============================="
+            echo "Date: $(date -u)"
+            echo "Architecture: ARM64"
+            echo "Runner: $RUNNER_OS"
+            echo
+            echo "APK:"
+            file work/chromium.apk 2>&1 || true
+            echo
+            echo "Frida:"
+            cat work/frida/version.txt 2>/dev/null || true
+            file work/frida/libfrida-gadget.so 2>&1 || true
+            echo
+            echo "APK package:"
+            cat reports/apk/badging.txt 2>/dev/null || true
+            echo
+            echo "Native libraries:"
+            cat reports/apk/arm64-libraries.txt 2>/dev/null || true
+          } > reports/build-report.txt
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-parasite-arm64-${{ github.run_number }}
+          path: |
+            dist/
+            reports/
+          if-no-files-found: warn
+          retention-days: 14
