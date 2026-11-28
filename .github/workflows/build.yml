@@ -503,18 +503,42 @@ jobs:
             | sort -u \
             > reports/recon/native/chrome-strings.txt || true
 
+      
       - name: Decompile DEX for reconnaissance
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           mkdir -p reports/recon/jadx
 
+          set +e
           tools/jadx/bin/jadx \
             --no-res \
             --threads-count 2 \
+            --show-bad-code \
             -d reports/recon/jadx \
             work/chromium.apk \
             2>&1 | tee reports/recon/jadx.log
+
+          JADX_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          echo "$JADX_STATUS" \
+            > reports/recon/jadx-exit-code.txt
+
+          if [ "$JADX_STATUS" -ne 0 ]; then
+            echo "::warning::JADX reported errors (exit code $JADX_STATUS). Keeping partial decompilation."
+          fi
+
+          if [ -d reports/recon/jadx/sources ]; then
+            echo "Decompiled source files:"
+            find reports/recon/jadx/sources \
+              -type f -name '*.java' | wc -l
+          else
+            echo "::warning::JADX did not generate a sources directory."
+          fi
+
+          echo "JADX reconnaissance step completed."
+
 
       - name: Identify Chromium initialization points
         run: |
