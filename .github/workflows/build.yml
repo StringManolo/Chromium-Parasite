@@ -1,3 +1,4 @@
+
 name: Chromium Parasite ARM64
 
 on:
@@ -13,7 +14,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
@@ -23,8 +24,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            curl unzip xz-utils file jq \
-            zipalign apksigner aapt
+            curl unzip xz-utils zstd \
+            file jq zipalign apksigner aapt
 
       - name: Read APK URL
         id: source
@@ -32,13 +33,13 @@ jobs:
           URL="$(grep -vE '^[[:space:]]*(#|$)' apk/source.url | head -n1 | tr -d '\r')"
 
           if [[ "$URL" != https://* ]]; then
-            echo "::error::apk/source.url must contain a direct HTTPS URL"
+            echo "::error::Invalid HTTPS URL in apk/source.url"
             exit 1
           fi
 
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
-      - name: Download Chromium APK
+      - name: Download Chromium
         run: |
           mkdir -p work reports dist
 
@@ -47,38 +48,200 @@ jobs:
             --location \
             --retry 3 \
             --retry-delay 2 \
-            --connect-timeout 20 \
+            --connect-timeout 30 \
+            --max-time 900 \
             "${{ steps.source.outputs.url }}" \
-            -o work/chromium.apk
+            -o work/download
 
-          file work/chromium.apk
+          file work/download | tee reports/download-type.txt
+          du -h work/download
 
-          if ! unzip -t work/chromium.apk >/dev/null 2>&1; then
-            echo "::error::Downloaded file is not a valid APK/ZIP"
-            exit 1
-          fi
+      - name: Extract and locate ARM64 APK
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import stat
+          import shutil
+          import zipfile
+          import tarfile
+          import subprocess
+          from pathlib import Path
 
-      - name: Inspect APK
+          source = Path("work/download")
+          root = Path("work/extracted").resolve()
+          root.mkdir(parents=True, exist_ok=True)
+
+          MIN_SIZE = 10 * 1024 * 1024
+
+          def safe_path(base, name):
+              target = (base / name).resolve()
+              if not target.is_relative_to(base):
+                  raise RuntimeError("Archive path traversal detected: " + name)
+              return target
+
+          def extract_zip(path, destination):
+              with zipfile.ZipFile(path) as z:
+                  for info in z.infolist():
+                      target = safe_path(destination, info.filename)
+
+                      # Reject symlinks.
+                      mode = info.external_attr >> 16
+                      if stat.S_ISLNK(mode):
+                          continue
+
+                      if info.is_dir():
+                          target.mkdir(parents=True, exist_ok=True)
+                      else:
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          with z.open(info) as src, open(target, "wb") as dst:
+                              shutil.copyfileobj(src, dst)
+
+          def extract_tar(path, destination):
+              with tarfile.open(path, "r:*") as archive:
+                  for member in archive:
+                      target = safe_path(destination, member.name)
+
+                      if member.isdir():
+                          target.mkdir(parents=True, exist_ok=True)
+                      elif member.isfile():
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          src = archive.extractfile(member)
+                          if src:
+                              with src, open(target, "wb") as dst:
+                                  shutil.copyfileobj(src, dst)
+
+                      # Symlinks, hardlinks and special files are ignored.
+
+          def is_apk(path):
+              if not zipfile.is_zipfile(path):
+                  return False
+              try:
+                  with zipfile.ZipFile(path) as z:
+                      return "AndroidManifest.xml" in z.namelist()
+              except Exception:
+                  return False
+
+          # A direct APK is already our target.
+          if is_apk(source):
+              shutil.copy2(source, root / "direct.apk")
+          else:
+              print("Input is an archive. Detecting format...")
+
+              if zipfile.is_zipfile(source):
+                  print("Detected ZIP")
+                  extract_zip(source, root)
+
+              else:
+                  # Detect Zstandard-compressed tar.
+                  with open(source, "rb") as f:
+                      magic = f.read(4)
+
+                  if magic == b"\x28\xb5\x2f\xfd":
+                      print("Detected Zstandard archive")
+                      tar_path = Path("work/archive.tar")
+                      with open(tar_path, "wb") as out:
+                          subprocess.run(
+                              ["zstd", "-d", "-c", str(source)],
+                              stdout=out,
+                              check=True
+                          )
+                      extract_tar(tar_path, root)
+
+                  else:
+                      try:
+                          print("Trying compressed TAR formats...")
+                          extract_tar(source, root)
+                      except tarfile.ReadError:
+                          sys.exit("Unsupported archive format")
+
+          # Search recursively for APKs.
+          candidates = []
+
+          for apk in root.rglob("*.apk"):
+              if not apk.is_file() or apk.stat().st_size < MIN_SIZE:
+                  continue
+
+              if not is_apk(apk):
+                  continue
+
+              with zipfile.ZipFile(apk) as z:
+                  names = z.namelist()
+
+              arm64 = any(
+                  name.startswith("lib/arm64-v8a/")
+                  and name.endswith(".so")
+                  for name in names
+              )
+
+              candidates.append({
+                  "path": apk,
+                  "size": apk.stat().st_size,
+                  "arm64": arm64,
+                  "name": apk.name
+              })
+
+          if not candidates:
+              sys.exit("No valid APK larger than 10 MB found")
+
+          # Prefer ChromePublic, then ARM64 native libraries, then size.
+          candidates.sort(
+              key=lambda x: (
+                  x["name"].lower() == "chromepublic.apk",
+                  x["arm64"],
+                  x["size"]
+              ),
+              reverse=True
+          )
+
+          print("\nDiscovered APKs:")
+          for item in candidates:
+              print(
+                  item["path"],
+                  item["size"],
+                  "ARM64:", item["arm64"]
+              )
+
+          selected = candidates[0]
+
+          if not selected["arm64"]:
+              print("WARNING: Selected APK has no ARM64 native libraries")
+
+          destination = Path("work/chromium.apk")
+          shutil.copy2(selected["path"], destination)
+
+          with open("reports/apk-selection.txt", "w") as f:
+              f.write("Selected: " + str(selected["path"]) + "\n")
+              f.write("Size: " + str(selected["size"]) + "\n")
+              f.write("ARM64: " + str(selected["arm64"]) + "\n")
+              f.write("\nAll candidates:\n")
+
+              for item in candidates:
+                  f.write(
+                      f'{item["path"]} | {item["size"]} | '
+                      f'ARM64={item["arm64"]}\n'
+                  )
+
+          print("\nSelected:", selected["path"])
+          PY
+
+      - name: Inspect selected APK
         run: |
           mkdir -p reports/apk
+
+          aapt dump badging work/chromium.apk \
+            | tee reports/apk/badging.txt
 
           unzip -l work/chromium.apk \
             > reports/apk/files.txt
 
           unzip -Z1 work/chromium.apk \
-            > reports/apk/file-list.txt
-
-          aapt dump badging work/chromium.apk \
-            > reports/apk/badging.txt
-
-          unzip -Z1 work/chromium.apk \
             | grep '^lib/arm64-v8a/.*\.so$' \
             > reports/apk/arm64-libraries.txt || true
 
-          cat reports/apk/badging.txt
-
-          if ! grep -q '^lib/arm64-v8a/' reports/apk/file-list.txt; then
-            echo "::warning::No ARM64 native libraries found in this APK"
+          if ! grep -q '^lib/arm64-v8a/' reports/apk/files.txt; then
+            echo "::error::Selected APK does not contain ARM64 libraries"
+            exit 1
           fi
 
       - name: Download Frida Gadget ARM64
@@ -118,9 +281,7 @@ jobs:
           ]
 
           if not candidates:
-              raise SystemExit(
-                  "Could not find Android ARM64 Frida Gadget asset"
-              )
+              raise SystemExit("ARM64 Gadget asset not found")
 
           asset = candidates[0]
 
@@ -132,8 +293,7 @@ jobs:
           )
 
           with open("work/frida/version.txt", "w") as f:
-              f.write(version + "\n")
-              f.write(asset["name"] + "\n")
+              f.write(version + "\n" + asset["name"] + "\n")
           PY
 
           xz -dc work/frida/gadget.so.xz \
@@ -144,17 +304,15 @@ jobs:
           sha256sum work/frida/libfrida-gadget.so \
             > work/frida/SHA256SUMS.txt
 
-      - name: Prepare experiment variants
+      - name: Prepare experiments
         run: |
           mkdir -p \
             dist/baseline \
             dist/variant-java-loader \
             dist/variant-native-loader \
-            dist/gadget-assets \
-            dist/dashboard
+            dist/gadget-assets
 
-          cp work/chromium.apk \
-            dist/baseline/chromium.apk
+          cp work/chromium.apk dist/baseline/chromium.apk
 
           cp work/frida/libfrida-gadget.so \
             dist/gadget-assets/
@@ -165,30 +323,22 @@ jobs:
           cp work/frida/SHA256SUMS.txt \
             dist/gadget-assets/
 
-          cp frida.config.json \
-            dist/gadget-assets/ 2>/dev/null || true
-
-          cp -r dashboard/* dist/dashboard/ 2>/dev/null || true
-
           cat > dist/EXPERIMENTS.txt <<'EOF'
-          Chromium Parasite - ARM64 experiments
+          Chromium Parasite ARM64
 
           Baseline:
-            Original APK, unmodified.
+            Original selected APK.
 
           Java loader:
-            Reserved for a validated Java/Smali startup injection.
+            Reserved for validated Java/Smali injection.
 
           Native loader:
-            Reserved for a validated native startup injection.
+            Reserved for validated native loading.
 
           Gadget assets:
-            ARM64 Frida Gadget and version information.
+            ARM64 Frida Gadget binary.
 
-          IMPORTANT:
-            No successful Gadget injection is claimed by this build.
-            Loader variants must be implemented and validated against
-            the actual APK structure before producing installable APKs.
+          No successful injection is claimed.
           EOF
 
       - name: Generate diagnostics
@@ -198,23 +348,20 @@ jobs:
 
           {
             echo "Chromium Parasite diagnostics"
-            echo "============================="
             echo "Date: $(date -u)"
-            echo "Architecture: ARM64"
-            echo "Runner: $RUNNER_OS"
             echo
-            echo "APK:"
-            file work/chromium.apk 2>&1 || true
+            echo "Download:"
+            file work/download 2>&1 || true
+            echo
+            echo "APK selection:"
+            cat reports/apk-selection.txt 2>/dev/null || true
+            echo
+            echo "APK metadata:"
+            cat reports/apk/badging.txt 2>/dev/null || true
             echo
             echo "Frida:"
             cat work/frida/version.txt 2>/dev/null || true
             file work/frida/libfrida-gadget.so 2>&1 || true
-            echo
-            echo "APK package:"
-            cat reports/apk/badging.txt 2>/dev/null || true
-            echo
-            echo "Native libraries:"
-            cat reports/apk/arm64-libraries.txt 2>/dev/null || true
           } > reports/build-report.txt
 
       - name: Upload artifacts
@@ -227,3 +374,4 @@ jobs:
             reports/
           if-no-files-found: warn
           retention-days: 14
+
